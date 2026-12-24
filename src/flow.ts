@@ -584,39 +584,79 @@ export class FlowDriver {
     const tile = page.locator(type === "image" ? "flow-image-tile" : "flow-video-tile").first();
     if (!(await tile.isVisible().catch(() => false))) return [];
 
+    // 1. Primary path: hover tile and click Flow's real Download button.
     await tile.hover({ timeout: 4000 }).catch(() => {});
-    await pause(page, 400);
-    const dlBtn = tile
-      .getByRole("button", { name: /download/i })
-      .or(page.getByRole("button", { name: /download/i }).first());
+    await pause(page, 600);
+    const dlBtn = tile.getByRole("button", { name: /^Download$/i }).first();
 
-    if (!(await dlBtn.first().isVisible().catch(() => false))) return [];
+    if (await dlBtn.isVisible().catch(() => false)) {
+      const downloadPromise = page.waitForEvent("download", { timeout: 15_000 }).catch(() => null);
+      await dlBtn.click({ timeout: 5000 }).catch(() => {});
+      await pause(page, 500);
 
-    const downloadPromise = page.waitForEvent("download", { timeout: 30_000 }).catch(() => null);
-    await dlBtn.first().click({ timeout: 5000 }).catch(() => {});
-    const download = await downloadPromise;
-    if (!download) return [];
+      // If Flow opened a resolution/format menu, click the best available option.
+      const menuItem = page
+        .locator(".cdk-overlay-pane [role='menuitem'], .cdk-overlay-pane button")
+        .filter({ hasText: /original|1k|2k|720p|1080p|download/i })
+        .first();
+      if (await menuItem.isVisible().catch(() => false)) {
+        await menuItem.click({ timeout: 4000 }).catch(() => {});
+      }
 
-    const suggested = download.suggestedFilename() || `${fileStem}.${type === "image" ? "png" : "mp4"}`;
-    const ext = extname(suggested) || (type === "image" ? ".png" : ".mp4");
-    const target = join(outputDir, `${sanitizeFileStem(fileStem)}${ext}`);
-    await download.saveAs(target);
+      const download = await downloadPromise;
+      if (download) {
+        const suggested = download.suggestedFilename() || `${fileStem}.${type === "image" ? "png" : "mp4"}`;
+        const ext = extname(suggested) || (type === "image" ? ".png" : ".mp4");
+        const target = join(outputDir, `${sanitizeFileStem(fileStem)}${ext}`);
+        await download.saveAs(target);
 
-    if (ext.toLowerCase() === ".zip") {
-      const tmp = mkdtempSync(join(tmpdir(), "flow-zip-"));
-      try {
-        extractZipArchive(target, tmp);
-        const extracted = readdirSync(tmp).map((name, i) => {
-          const dest = join(outputDir, `${sanitizeFileStem(fileStem)}-${String(i + 1).padStart(2, "0")}${extname(name)}`);
-          copyFileSync(join(tmp, name), dest);
-          return dest;
-        });
-        return extracted.length ? extracted : [target];
-      } finally {
-        rmSync(tmp, { recursive: true, force: true });
+        if (ext.toLowerCase() === ".zip") {
+          const tmp = mkdtempSync(join(tmpdir(), "flow-zip-"));
+          try {
+            extractZipArchive(target, tmp);
+            const extracted = readdirSync(tmp).map((name, i) => {
+              const dest = join(outputDir, `${sanitizeFileStem(fileStem)}-${String(i + 1).padStart(2, "0")}${extname(name)}`);
+              copyFileSync(join(tmp, name), dest);
+              return dest;
+            });
+            return extracted.length ? extracted : [target];
+          } finally {
+            rmSync(tmp, { recursive: true, force: true });
+          }
+        }
+        return [target];
+      }
+      await this.dismissOverlays(page).catch(() => {});
+    }
+
+    // 2. Fallback path: download directly from the authenticated tile media URL (full-res img/video src).
+    const mediaInfo = await tile
+      .evaluate((el, mediaType) => {
+        const node = el.querySelector(mediaType === "image" ? "img" : "video") as HTMLImageElement | HTMLVideoElement | null;
+        if (!node) return null;
+        const src = (node as HTMLImageElement).currentSrc || node.getAttribute("src") || "";
+        return src ? { src } : null;
+      }, type)
+      .catch(() => null);
+
+    if (mediaInfo?.src) {
+      const resp = await page.request.get(mediaInfo.src, { timeout: 30_000 }).catch(() => null);
+      if (resp && resp.ok()) {
+        const ct = resp.headers()["content-type"] || "";
+        let ext = type === "image" ? ".png" : ".mp4";
+        if (ct.includes("jpeg") || ct.includes("jpg")) ext = ".jpg";
+        else if (ct.includes("webp")) ext = ".webp";
+        else if (ct.includes("png")) ext = ".png";
+        else if (ct.includes("mp4")) ext = ".mp4";
+
+        const target = join(outputDir, `${sanitizeFileStem(fileStem)}${ext}`);
+        const buf = await resp.body();
+        writeFileSync(target, buf);
+        return [target];
       }
     }
-    return [target];
+
+    return [];
   }
 
   async listAssets(): Promise<{ assets: FlowAsset[]; count: number }> {
@@ -624,20 +664,35 @@ export class FlowDriver {
     await this.dismissOverlays(page);
 
     const assets = await page.evaluate(() => {
+      const ACTION_NAMES = new Set([
+        "favourite",
+        "favorite",
+        "reuse prompt",
+        "download",
+        "more options",
+        "animate",
+        "extend",
+        "edit",
+      ]);
       const out: { title: string; kind: "image" | "video" | "scene" | "character" | "unknown"; mediaId?: string; url?: string }[] = [];
       const seen = new Set<string>();
-      for (const el of document.querySelectorAll("flow-image-tile, flow-video-tile, flow-character-card, [data-media-id]")) {
+      for (const el of document.querySelectorAll("flow-image-tile, flow-video-tile, flow-character-card")) {
         const tag = el.tagName.toLowerCase();
+        const mediaEl = el.querySelector("[data-media-id]");
         const mediaId =
           el.getAttribute("data-media-id") ||
-          el.querySelector("[data-media-id]")?.getAttribute("data-media-id") ||
+          mediaEl?.getAttribute("data-media-id") ||
           undefined;
-        const title =
-          el.getAttribute("aria-label") ||
-          el.querySelector("[title]")?.getAttribute("title") ||
-          el.textContent?.replace(/\s+/g, " ").trim().slice(0, 80) ||
-          mediaId ||
-          "Untitled";
+
+        let cleanTitle = "";
+        for (const btn of el.querySelectorAll("button")) {
+          const txt = (btn.getAttribute("aria-label") || btn.textContent || "").replace(/\s+/g, " ").trim();
+          if (!txt || ACTION_NAMES.has(txt.toLowerCase())) continue;
+          if (/^(favorite|redo|download|more_vert|motion_blur|play_arrow)/i.test(txt)) continue;
+          cleanTitle = txt;
+          break;
+        }
+        const title = cleanTitle || el.getAttribute("aria-label") || mediaId || "Untitled";
         const key = mediaId || `${tag}:${title}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -660,8 +715,12 @@ export class FlowDriver {
     await this.dismissOverlays(page);
     mkdirSync(outputDir, { recursive: true });
 
-    const tile = page.getByText(title, { exact: true }).first();
-    if (!(await tile.isVisible().catch(() => false))) {
+    const tile = page.locator("flow-image-tile, flow-video-tile").filter({ hasText: title }).first();
+    const targetNode = (await tile.isVisible().catch(() => false))
+      ? tile
+      : page.getByText(title, { exact: true }).first();
+
+    if (!(await targetNode.isVisible().catch(() => false))) {
       throw new FlowError(`Asset "${title}" not found in the open Flow project.`, {
         code: "ASSET_NOT_FOUND",
         charged: "no",
@@ -669,16 +728,53 @@ export class FlowDriver {
       });
     }
 
-    await tile.hover({ timeout: 5000 });
-    await pause(page, 400);
-    const dlPromise = page.waitForEvent("download", { timeout: 45_000 });
-    const dlBtn = page.getByRole("button", { name: /download/i }).first();
-    await dlBtn.click({ timeout: 5000 });
-    const download = await dlPromise;
-    const ext = extname(download.suggestedFilename()) || ".bin";
-    const dest = join(outputDir, `${sanitizeFileStem(title)}${ext}`);
-    await download.saveAs(dest);
-    return { files: [dest] };
+    await targetNode.hover({ timeout: 5000 });
+    await pause(page, 600);
+    const dlBtn = tile.getByRole("button", { name: /^Download$/i }).first();
+    if (await dlBtn.isVisible().catch(() => false)) {
+      const dlPromise = page.waitForEvent("download", { timeout: 15_000 }).catch(() => null);
+      await dlBtn.click({ timeout: 5000 }).catch(() => {});
+      const download = await dlPromise;
+      if (download) {
+        const ext = extname(download.suggestedFilename()) || ".png";
+        const dest = join(outputDir, `${sanitizeFileStem(title)}${ext}`);
+        await download.saveAs(dest);
+        return { files: [dest] };
+      }
+      await this.dismissOverlays(page).catch(() => {});
+    }
+
+    // Fallback: fetch full-res media directly via authenticated browser context.
+    const mediaInfo = await tile
+      .evaluate((el) => {
+        const img = el.querySelector("img") as HTMLImageElement | null;
+        const vid = el.querySelector("video") as HTMLVideoElement | null;
+        const isVideo = Boolean(vid);
+        const src = isVideo ? (vid?.currentSrc || vid?.getAttribute("src") || "") : (img?.currentSrc || img?.getAttribute("src") || "");
+        return src ? { src, isVideo } : null;
+      })
+      .catch(() => null);
+
+    if (mediaInfo?.src) {
+      const resp = await page.request.get(mediaInfo.src, { timeout: 30_000 }).catch(() => null);
+      if (resp && resp.ok()) {
+        const ct = resp.headers()["content-type"] || "";
+        let ext = mediaInfo.isVideo ? ".mp4" : ".png";
+        if (ct.includes("jpeg") || ct.includes("jpg")) ext = ".jpg";
+        else if (ct.includes("webp")) ext = ".webp";
+        else if (ct.includes("png")) ext = ".png";
+        else if (ct.includes("mp4")) ext = ".mp4";
+        const dest = join(outputDir, `${sanitizeFileStem(title)}${ext}`);
+        writeFileSync(dest, await resp.body());
+        return { files: [dest] };
+      }
+    }
+
+    throw new FlowError(`Could not download asset "${title}".`, {
+      code: "DOWNLOAD_FAILED",
+      charged: "no",
+      next_action: "Verify the asset is visible and retry flow_download.",
+    });
   }
 
   async trashAsset(title: string): Promise<{ trashed: string }> {
