@@ -1,0 +1,43 @@
+{
+  "name": "google-flow-mcp",
+  "version": "1.0.0",
+  "description": "MCP server that lets AI agents generate images and videos with Google Flow (flow.google.com) via your own signed-in Chrome profile, with account-safety circuit breakers, passive RPC telemetry, credit caps, and --no-spend mode.",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "google-flow-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "start:no-spend": "node dist/index.js --no-spend",
+    "login": "node dist/login.js",
+    "test": "tsc && node --test \"test/*.test.mjs\""
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "google-flow",
+    "veo",
+    "omni",
+    "nano-banana",
+    "imagen",
+    "video-generation",
+    "image-generation",
+    "playwright",
+    "cdp"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.11"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "playwright-core": "^1.63.0",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
