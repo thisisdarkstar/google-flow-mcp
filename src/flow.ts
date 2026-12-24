@@ -49,12 +49,18 @@ export class FlowDriver {
   }
 
   private async detectLayout(page: Page): Promise<FlowLayout> {
-    const agentToggle = page.getByRole("button", { name: /^(Flow )?Agent$/ });
+    const agentToggle = page.getByRole("button", { name: /^(Flow )?Agent$/i });
     if (await agentToggle.isVisible().catch(() => false)) return "classic";
     if (await page.getByRole("button", { name: "Remove command" }).isVisible().catch(() => false)) {
       return "agent_first";
     }
     if (await page.getByRole("textbox", { name: /for direct prompting/i }).isVisible().catch(() => false)) {
+      return "agent_first";
+    }
+    if (
+      (await page.getByRole("button", { name: "Open session history" }).isVisible().catch(() => false)) ||
+      (await page.getByRole("textbox", { name: /what do you want to create/i }).isVisible().catch(() => false))
+    ) {
       return "agent_first";
     }
     return "unknown";
@@ -104,6 +110,18 @@ export class FlowDriver {
           state.account = emailLine;
           this.lastKnownAccount = emailLine;
         }
+        if (!state.account) {
+          const innerLabel = await accountBtn
+            .locator('button[aria-label*="Google Account"]')
+            .first()
+            .getAttribute("aria-label")
+            .catch(() => null);
+          const emailMatch = innerLabel?.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
+          if (emailMatch?.[1]) {
+            state.account = emailMatch[1];
+            this.lastKnownAccount = emailMatch[1];
+          }
+        }
       }
       state.credits_remaining = await this.readRemainingCredits(page).catch(() => undefined);
       const trigger = this.settingsTrigger(page);
@@ -121,10 +139,9 @@ export class FlowDriver {
 
   private promptBox(page: Page): Locator {
     return page
-      .locator('[contenteditable="true"], textarea, [role="textbox"]')
-      .filter({ hasNotText: /^$/ })
-      .or(page.getByRole("textbox"))
-      .last();
+      .getByRole("textbox", { name: /what do you want to create|for direct prompting|describe/i })
+      .or(page.locator('[contenteditable="true"], textarea'))
+      .first();
   }
 
   private async closeWhatsNew(page: Page): Promise<boolean> {
@@ -211,8 +228,21 @@ export class FlowDriver {
     const { type, model, aspect_ratio, duration, resolution, variants } = job.params;
 
     if (layout === "agent_first") {
-      const cmd = job.params.first_frame && job.params.last_frame ? "animate" : type;
-      await this.selectAgentFirstCommand(page, cmd);
+      const directPrompting = await page
+        .getByRole("textbox", { name: /for direct prompting/i })
+        .isVisible()
+        .catch(() => false);
+      if (directPrompting) {
+        const cmd = job.params.first_frame && job.params.last_frame ? "animate" : type;
+        await this.selectAgentFirstCommand(page, cmd);
+      } else {
+        // Docked Flow Agent panel is open without slash commands. Try closing it if we want classic controls.
+        const closeAgent = page.getByRole("button", { name: "Close", exact: true }).first();
+        if (await closeAgent.isVisible().catch(() => false)) {
+          await closeAgent.click({ timeout: 3000 }).catch(() => {});
+          await pause(page, 600);
+        }
+      }
     }
 
     const trigger = this.settingsTrigger(page);
